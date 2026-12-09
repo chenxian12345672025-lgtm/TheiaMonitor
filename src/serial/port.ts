@@ -1,4 +1,5 @@
-import { FRAME_TYPE, FRAME_SIZE } from './protocol';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 
 /**
  * WebSerial API 类型定义
@@ -136,8 +137,13 @@ export class SerialPortManager {
     }
 
     if (this.reader) {
-      await this.reader.cancel();
+      const reader = this.reader;
       this.reader = null;
+      try {
+        await reader.cancel();
+      } finally {
+        reader.releaseLock();
+      }
     }
 
     if (this.port && this.isOpen) {
@@ -177,6 +183,10 @@ export class SerialPortManager {
       }
     } finally {
       this.readingAbortController = null;
+      if (this.reader === reader) {
+        this.reader = null;
+        reader.releaseLock();
+      }
     }
   }
 
@@ -188,12 +198,13 @@ export class SerialPortManager {
       throw new Error('Serial port not open');
     }
 
+    const writer = this.port.writable.getWriter();
     try {
-      const writer = this.port.writable.getWriter();
       await writer.write(data);
-      writer.releaseLock();
     } catch (error) {
       throw new Error(`Failed to write to serial port: ${error}`);
+    } finally {
+      writer.releaseLock();
     }
   }
 
@@ -212,17 +223,14 @@ export class SerialPortManager {
   }
 }
 
-// ── Tauri TCP (v2 API) ─────────────────────────────────────────────
-import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
-
 /**
- * TCP 端口管理器 (通过 Tauri Rust 后端 std::net::TcpStream)
+ * TCP 端口管理器，通过桌面进程监听来自 MCU 的连接。
  *
  * 接口与 SerialPortManager 对齐，TelemetrySerialManager 可无感切换。
  */
 export class TcpPortManager {
   private isOpen = false;
+  private isOpening = false;
   private readCallbacks: Array<(data: Uint8Array) => void> = [];
   private disconnectedCallback: (() => void) | null = null;
   private unlistenDisconnect: (() => void) | null = null;
@@ -230,42 +238,62 @@ export class TcpPortManager {
 
   static isSupported(): boolean { return true; }
 
-  async connect(ip: string, port: number): Promise<void> {
-    console.log('[TcpPort] listening on 0.0.0.0:', port, 'invoke=', typeof invoke);
-    let result: unknown;
+  async connect(_ip: string, port: number): Promise<void> {
+    if (this.isOpen || this.isOpening) throw new Error('TCP listener is already running');
+    const electronTcp = window.theiaElectron?.tcp;
+    this.isOpening = true;
     try {
-      result = await invoke('tcp_listen', { port });
-    } catch (e: any) {
-      console.error('[TcpPort] invoke error:', e);
-      throw new Error(`TCP listen failed: ${e?.message || e} (invoke type=${typeof invoke})`);
-    }
-    console.log('[TcpPort] tcp_listen result:', result);
-    this.isOpen = true;
-    this.unlistenData = await listen<number[]>('tcp-data', (event) => {
-      console.log('[TcpPort] tcp-data received, len=', event.payload.length);
-      const data = new Uint8Array(event.payload);
-      for (const cb of this.readCallbacks) {
-        try { cb(data); } catch (e) { console.error(e); }
+      if (electronTcp) {
+        this.unlistenData = electronTcp.onData((data) => this.receiveData(data));
+        this.unlistenDisconnect = electronTcp.onDisconnect(() => this.handleDisconnect());
+        await electronTcp.start(port);
+      } else {
+        this.unlistenData = await listen<number[]>('tcp-data', ({ payload }) => {
+          this.receiveData(new Uint8Array(payload));
+        });
+        this.unlistenDisconnect = await listen('tcp-disconnected', () => this.handleDisconnect());
+        await invoke('tcp_listen', { port });
       }
-    });
-    this.unlistenDisconnect = await listen('tcp-disconnected', () => {
-      console.log('[TcpPort] tcp-disconnected event');
-      this.isOpen = false;
-      if (this.disconnectedCallback) this.disconnectedCallback();
-    });
+      this.isOpen = true;
+    } catch (error) {
+      this.removeListeners();
+      throw new Error(`TCP listen failed: ${error instanceof Error ? error.message : error}`);
+    } finally {
+      this.isOpening = false;
+    }
   }
 
   async close(): Promise<void> {
-    console.log('[TcpPort] close');
+    this.removeListeners();
+    this.isOpen = false;
+    const electronTcp = window.theiaElectron?.tcp;
+    if (electronTcp) await electronTcp.stop();
+    else {
+      try { await invoke('tcp_stop'); } catch {}
+    }
+  }
+
+  private receiveData(data: Uint8Array): void {
+    for (const cb of this.readCallbacks) {
+      try { cb(data); } catch (e) { console.error(e); }
+    }
+  }
+
+  private handleDisconnect(): void {
+    this.removeListeners();
+    this.isOpen = false;
+    this.disconnectedCallback?.();
+  }
+
+  private removeListeners(): void {
     if (this.unlistenData) { this.unlistenData(); this.unlistenData = null; }
     if (this.unlistenDisconnect) { this.unlistenDisconnect(); this.unlistenDisconnect = null; }
-    try { await invoke('tcp_stop'); } catch {}
-    this.isOpen = false;
   }
 
   async write(data: Uint8Array): Promise<void> {
-    console.log('[TcpPort] write', data.length, 'bytes');
-    await invoke('tcp_send', { data: Array.from(data) });
+    const electronTcp = window.theiaElectron?.tcp;
+    if (electronTcp) await electronTcp.send(data);
+    else await invoke('tcp_send', { data: Array.from(data) });
   }
 
   onData(cb: (data: Uint8Array) => void): void { this.readCallbacks.push(cb); }

@@ -83,13 +83,16 @@ src/
 
 ```bash
 npm install
-npm run dev        # 开发服务器
+npm run front      # Web 前端，使用模拟数据
 npm run test       # 运行测试
-npm run build      # Web 构建
-npm run tauri:dev  # Tauri 桌面开发
-npm run tauri:build# 打包 EXE
-npm run cap:sync   # 打包 APK
+npm run dev        # Tauri 桌面开发
+npm run build      # 打包 Tauri 桌面版
+npm run electron:dev   # 启动 Electron 桌面开发版
+npm run electron:build # 打包 Electron Windows x64 安装程序
+npm run cap:sync       # 同步 Capacitor Android 工程
 ```
+
+Electron 开发和打包需要 Node.js 22.12 或更高版本。安装包输出到 `build/electron/`。在 Electron 中，可通过串口选择窗口连接 UART 或 USB-CDC 设备。使用 WiFi SPI 图传时，上位机监听设置中的 TCP 端口，MCU 连接到电脑的局域网 IP 和该端口。
 
 ## 开发进度
 
